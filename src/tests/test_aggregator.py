@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from typing import List
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -348,9 +349,8 @@ class TestUsageAggregator:
     ) -> None:
         """Test daily aggregation with date filters."""
         start_date = datetime(2024, 1, 15, tzinfo=timezone.utc)
-        end_date = datetime(
-            2024, 1, 31, 23, 59, 59, tzinfo=timezone.utc
-        )  # Include the whole day
+        # end_date is inclusive - pass Jan 31 to include all of Jan 31
+        end_date = datetime(2024, 1, 31, tzinfo=timezone.utc)
 
         result = aggregator.aggregate_daily(sample_entries, start_date, end_date)
 
@@ -620,3 +620,171 @@ class TestUsageAggregator:
         assert monthly_result[0]["month"] == "2024-01"
         assert monthly_result[1]["month"] == "2024-02"
         assert monthly_result[2]["month"] == "2024-03"
+
+    def test_aggregate_daily_with_date_filters(
+        self, aggregator: UsageAggregator
+    ) -> None:
+        """Test aggregate_daily with date range filters."""
+        entries = []
+        # Create entries across 10 days
+        for i in range(10):
+            date = datetime(2024, 1, i + 1, 12, 0, tzinfo=timezone.utc)
+            entries.append(
+                UsageEntry(
+                    timestamp=date,
+                    input_tokens=100 * (i + 1),
+                    output_tokens=50 * (i + 1),
+                    cost_usd=0.001 * (i + 1),
+                    model="claude-3-haiku",
+                    message_id=f"msg_{i}",
+                    request_id=f"req_{i}",
+                )
+            )
+
+        # Filter for days 3-7 (Jan 3 to Jan 7)
+        start_date = datetime(2024, 1, 3, tzinfo=timezone.utc)
+        # end_date is inclusive - to get Jan 3-7, pass Jan 7
+        end_date = datetime(2024, 1, 7, tzinfo=timezone.utc)
+
+        result = aggregator.aggregate_daily(entries, start_date, end_date)
+
+        # Should have 5 days (Jan 3, 4, 5, 6, 7)
+        assert len(result) == 5
+        assert result[0]["date"] == "2024-01-03"
+        assert result[-1]["date"] == "2024-01-07"
+
+        # Verify token counts for first day (Jan 3 = day 3, 300 input tokens)
+        assert result[0]["input_tokens"] == 300
+        assert result[0]["output_tokens"] == 150
+
+    def test_aggregate_monthly_with_date_filters(
+        self, aggregator: UsageAggregator
+    ) -> None:
+        """Test aggregate_monthly with date range filters."""
+        entries = []
+        # Create entries spanning 3 months
+        for month in [11, 12]:
+            for day in [5, 15, 25]:
+                date = datetime(2024, month, day, tzinfo=timezone.utc)
+                entries.append(
+                    UsageEntry(
+                        timestamp=date,
+                        input_tokens=1000,
+                        output_tokens=500,
+                        cost_usd=0.01,
+                        model="claude-3-haiku",
+                        message_id=f"msg_{month}_{day}",
+                        request_id=f"req_{month}_{day}",
+                    )
+                )
+
+        # Also add January 2025 entries
+        for day in [5, 15]:
+            date = datetime(2025, 1, day, tzinfo=timezone.utc)
+            entries.append(
+                UsageEntry(
+                    timestamp=date,
+                    input_tokens=1000,
+                    output_tokens=500,
+                    cost_usd=0.01,
+                    model="claude-3-haiku",
+                    message_id=f"msg_2025_1_{day}",
+                    request_id=f"req_2025_1_{day}",
+                )
+            )
+
+        # Filter to December 2024 only
+        start_date = datetime(2024, 12, 1, tzinfo=timezone.utc)
+        end_date = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+        result = aggregator.aggregate_monthly(entries, start_date, end_date)
+
+        # Should have 1 month (December 2024)
+        assert len(result) == 1
+        assert result[0]["month"] == "2024-12"
+        assert result[0]["input_tokens"] == 3000  # 3 days * 1000
+        assert result[0]["output_tokens"] == 1500  # 3 days * 500
+
+    @patch("claude_monitor.data.reader.load_usage_entries")
+    def test_aggregate_with_date_filters(
+        self, mock_load: Mock, aggregator: UsageAggregator
+    ) -> None:
+        """Test main aggregate method with date filters."""
+        entries = []
+        for i in range(5):
+            date = datetime(2024, 1, i + 1, 12, 0, tzinfo=timezone.utc)
+            entries.append(
+                UsageEntry(
+                    timestamp=date,
+                    input_tokens=100,
+                    output_tokens=50,
+                    cost_usd=0.001,
+                    model="claude-3-haiku",
+                    message_id=f"msg_{i}",
+                    request_id=f"req_{i}",
+                )
+            )
+
+        mock_load.return_value = (entries, None)
+
+        # Test with date filters
+        start_date = datetime(2024, 1, 2, tzinfo=timezone.utc)
+        # end_date is inclusive - to get Jan 2-3, pass Jan 3
+        end_date = datetime(2024, 1, 3, tzinfo=timezone.utc)
+
+        result = aggregator.aggregate(start_date=start_date, end_date=end_date)
+
+        # Should have 2 days (Jan 2, 3)
+        assert len(result) == 2
+        assert result[0]["date"] == "2024-01-02"
+        assert result[1]["date"] == "2024-01-03"
+
+        # Test without filters - should return all
+        result_all = aggregator.aggregate()
+        assert len(result_all) == 5
+
+    def test_timezone_grouping_and_filters(self, tmp_path) -> None:
+        """Entries should be grouped and filtered using the selected timezone."""
+        from claude_monitor.core.models import UsageEntry
+
+        # Two entries around the UTC day boundary
+        e1 = UsageEntry(
+            timestamp=datetime(2023, 12, 31, 23, 30, tzinfo=timezone.utc),
+            input_tokens=100,
+            output_tokens=50,
+            cache_creation_tokens=0,
+            cache_read_tokens=0,
+            cost_usd=0.001,
+            model="m",
+            message_id="a",
+            request_id="a",
+        )
+        e2 = UsageEntry(
+            timestamp=datetime(2024, 1, 1, 0, 30, tzinfo=timezone.utc),
+            input_tokens=200,
+            output_tokens=100,
+            cache_creation_tokens=0,
+            cache_read_tokens=0,
+            cost_usd=0.002,
+            model="m",
+            message_id="b",
+            request_id="b",
+        )
+
+        entries = [e1, e2]
+
+        # Under UTC they should fall into different dates (2023-12-31 and 2024-01-01)
+        agg_utc = UsageAggregator(data_path=str(tmp_path), timezone="UTC")
+        res_utc = agg_utc.aggregate_daily(entries)
+        assert len(res_utc) == 2
+        assert res_utc[0]["date"] == "2023-12-31"
+        assert res_utc[1]["date"] == "2024-01-01"
+
+        # Under America/New_York (UTC-5) both timestamps belong to 2023-12-31
+        agg_est = UsageAggregator(data_path=str(tmp_path), timezone="America/New_York")
+        res_est = agg_est.aggregate_daily(entries)
+        assert len(res_est) == 1
+        assert res_est[0]["date"] == "2023-12-31"
+        # Validate totals
+        assert res_est[0]["input_tokens"] == 300
+        assert res_est[0]["output_tokens"] == 150
