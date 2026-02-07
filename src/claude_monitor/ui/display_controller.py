@@ -3,7 +3,9 @@
 Orchestrates UI components and coordinates display updates.
 """
 
+import json
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -48,6 +50,7 @@ class DisplayController:
         config_dir = Path.home() / ".claude" / "config"
         config_dir.mkdir(parents=True, exist_ok=True)
         self.notification_manager = NotificationManager(config_dir)
+        self.write_state_enabled = False
 
     def _extract_session_data(self, active_block: Dict[str, Any]) -> Dict[str, Any]:
         """Extract basic session data from active block."""
@@ -299,7 +302,102 @@ class DisplayController:
             )
             return self.buffer_manager.create_screen_renderable(screen_buffer)
 
+        # Write state file if enabled
+        if self.write_state_enabled:
+            self._write_state_file(processed_data, args)
+
         return self.buffer_manager.create_screen_renderable(screen_buffer)
+
+    def _write_state_file(self, processed_data: Dict[str, Any], args: Any) -> None:
+        """Write current state to JSON file for external consumers.
+
+        Args:
+            processed_data: Processed session data from _process_active_session_data
+            args: Command line arguments
+        """
+        try:
+            # Extract values from processed_data
+            tokens_used = processed_data.get("tokens_used", 0)
+            token_limit = processed_data.get("token_limit", 0)
+            tokens_percent = processed_data.get("usage_percentage", 0)
+
+            cost_used = processed_data.get("session_cost", 0.0)
+            cost_limit = processed_data.get("cost_limit_p90", 0.0)
+            cost_percent = (cost_used / cost_limit * 100) if cost_limit > 0 else 0
+
+            messages_used = processed_data.get("sent_messages", 0)
+            messages_limit = processed_data.get("messages_limit_p90", 0)
+            messages_percent = (messages_used / messages_limit * 100) if messages_limit > 0 else 0
+
+            # burn_rate is a float (tokens per minute) from calculate_hourly_burn_rate()
+            token_burn_rate = processed_data.get("burn_rate", 0.0)
+
+            # Get reset time from processed_data (already calculated correctly)
+            reset_time = processed_data.get("reset_time")
+            if reset_time is None:
+                # This shouldn't happen, but provide a fallback
+                logger = logging.getLogger(__name__)
+                logger.warning("reset_time not found in processed_data, skipping state file write")
+                return
+
+            current_time = datetime.now(pytz.UTC)
+
+            # Calculate seconds remaining until reset
+            reset_seconds = int((reset_time - current_time).total_seconds())
+
+            # Convert reset time to user's timezone for formatted display
+            tz_handler = TimezoneHandler(default_tz="Europe/Warsaw")
+            timezone_to_use = (
+                args.timezone
+                if tz_handler.validate_timezone(args.timezone)
+                else "Europe/Warsaw"
+            )
+            reset_time_local = tz_handler.convert_to_timezone(reset_time, timezone_to_use)
+
+            # Format time based on user preference
+            time_format = get_time_format_preference(args)
+            formatted_time = format_display_time(reset_time_local, time_format, include_seconds=False)
+
+            # Build state dictionary
+            state = {
+                'messages': {
+                    'used': messages_used,
+                    'limit': messages_limit,
+                    'percent': round(messages_percent, 2)
+                },
+                'tokens': {
+                    'used': tokens_used,
+                    'limit': token_limit,
+                    'percent': round(tokens_percent, 2)
+                },
+                'cost': {
+                    'used': cost_used,
+                    'limit': cost_limit,
+                    'percent': round(cost_percent, 2)
+                },
+                'reset': {
+                    'timestamp': reset_time.isoformat(),
+                    'secondsRemaining': reset_seconds,
+                    'formattedTime': formatted_time
+                },
+                'burnRate': {
+                    'tokens': round(token_burn_rate, 2),
+                    'messages': 0
+                },
+                'lastUpdate': datetime.now(timezone.utc).isoformat()
+            }
+
+            # Write to file
+            report_dir = os.environ.get(
+                "CLAUDE_MONITOR_REPORT_DIR",
+                str(Path.home() / ".claude-monitor" / "reports")
+            )
+            state_file = Path(report_dir) / 'current.json'
+            state_file.write_text(json.dumps(state, indent=2))
+
+        except Exception as e:
+            logger = logging.getLogger(__name__)
+            logger.error(f"Failed to write state file: {e}", exc_info=True)
 
     def _process_active_session_data(
         self,
@@ -390,6 +488,7 @@ class DisplayController:
             "show_exceed_notification": notifications["show_exceed_notification"],
             "show_tokens_will_run_out": notifications["show_cost_will_exceed"],
             "original_limit": original_limit,
+            "reset_time": time_data["reset_time"],  # Add reset_time for state file
         }
 
     def _calculate_model_distribution(
